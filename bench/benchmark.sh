@@ -44,5 +44,5 @@ for test in set get; do
   rd=$(bench "$REDIS_PORT" "$test")
   ratio=$(python3 -c "print(round($kv / $rd, 3))")
   printf '%-6s %14s %14s %8s\n' "$test" "$kv" "$rd" "$ratio"
-  echo "{\"test\": \"$test\", \"clients\": $CLIENTS, \"requests\": $REQUESTS, \"pipeline\": $PIPELINE, \"keyspace\": $KEYSPACE, \"runs\": $RUNS, \"kv_store_rps\": $kv, \"redis_rps\": $rd, \"ratio\": $ratio, \"redis_version\": \"$(redis-server --version | grep -oE 'v=[0-9.]+' | cut -d= -f2)\", \"commit\": \"$commit\", \"dirty\": $dirty, \"timestamp\": \"$(date +%Y-%m-%dT%H:%M:%S)\"}" >> results/benchmark.jsonl
+  echo "{\"test\": \"$test\", \"clients\": $CLIENTS, \"requests\": $REQUESTS, \"pipeline\": $PIPELINE, \"keyspace\": $KEYSPACE, \"runs\": $RUNS, \"kv_store_rps\": $kv, \"redis_rps\": $rd, \"ratio\": $ratio, \"host\": \"$(uname -sm)\", \"redis_version\": \"$(redis-server --version | grep -oE 'v=[0-9.]+' | cut -d= -f2)\", \"commit\": \"$commit\", \"dirty\": $dirty, \"timestamp\": \"$(date +%Y-%m-%dT%H:%M:%S)\"}" >> results/benchmark.jsonl
 done

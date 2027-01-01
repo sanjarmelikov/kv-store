@@ -10,7 +10,7 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 
 # Everything except main(), shared by the server and the unit tests.
 add_library(kvcore STATIC
-  src/resp.cpp src/store.cpp src/aof.cpp src/commands.cpp src/server.cpp
+  src/resp.cpp src/dict.cpp src/store.cpp src/aof.cpp src/commands.cpp src/server.cpp
   src/poller_epoll.cpp src/poller_kqueue.cpp)
 target_include_directories(kvcore PUBLIC src)
 

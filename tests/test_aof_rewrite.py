@@ -59,12 +59,16 @@ def test_second_rewrite_while_running_is_refused_or_fine(tmp_path):
 def test_auto_rewrite_when_the_aof_doubles(tmp_path):
     s = Server(tmp_path / "e.aof", extra_args=["--auto-aof-rewrite-min-size", "200000"]).start()
     r = s.client()
-    pipe = r.pipeline(transaction=False)
-    for i in range(20_000):  # ~600 KB of log for one key
-        pipe.set("same", i)
-    pipe.execute()
-    time.sleep(1.0)  # the loop notices the growth, forks, and swaps
-    assert s.aof.stat().st_size < 1000
+    logged = 0
+    for _ in range(8):  # bursts of ~600 KB of log, all for one key
+        pipe = r.pipeline(transaction=False)
+        for i in range(20_000):
+            pipe.set("same", i)
+            logged += len(f"*3\r\n$3\r\nSET\r\n$4\r\nsame\r\n$5\r\n{i}\r\n")
+        pipe.execute()
+        time.sleep(0.25)  # the loop notices the growth, forks, and swaps
+    # The exact size depends on when each fork lands: writes made during a rewrite are kept.
+    assert s.aof.stat().st_size < logged / 2
     assert r.get("same") == b"19999"
     s.stop()
 

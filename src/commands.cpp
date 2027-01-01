@@ -27,6 +27,15 @@ std::optional<int64_t> to_int(const std::string& s) {
     return v;
 }
 
+// The absolute deadline for an expiry argument: `n` seconds or milliseconds, counted from
+// `base` (the current time, or 0 if `n` is already absolute). nullopt if it overflows.
+std::optional<Millis> to_deadline(int64_t n, bool seconds, Millis base) {
+    Millis ms = 0, when = 0;
+    if (__builtin_mul_overflow(n, seconds ? int64_t{1000} : int64_t{1}, &ms)) return std::nullopt;
+    if (__builtin_add_overflow(ms, base, &when)) return std::nullopt;
+    return when;
+}
+
 void wrong_args(std::string& out, const std::string& name) {
     reply_error(out, "ERR wrong number of arguments for '" + lower(name) + "' command");
 }
@@ -35,12 +44,12 @@ constexpr const char* kNotInt = "ERR value is not an integer or out of range";
 
 }  // namespace
 
-void Engine::log(const Command& cmd) { aof_->append(cmd); }
-
 void Engine::replay(const Command& cmd) {
     replaying_ = true;
+    store_.set_loading(true);
     std::string discard;
     execute(cmd, discard);
+    store_.set_loading(false);
     replaying_ = false;
 }
 
@@ -101,11 +110,9 @@ bool Engine::execute(const Command& cmd, std::string& out) {
             else if (opt == "KEEPTTL") keepttl = true;
             else if ((opt == "EX" || opt == "PX" || opt == "EXAT" || opt == "PXAT") && i + 1 < argc && !deadline) {
                 auto n = to_int(cmd[++i]);
-                if (!n || *n <= 0) return reply_error(out, "ERR invalid expire time in 'set' command"), true;
-                if (opt == "EX") deadline = store_.now() + *n * 1000;
-                else if (opt == "PX") deadline = store_.now() + *n;
-                else if (opt == "EXAT") deadline = *n * 1000;
-                else deadline = *n;
+                bool absolute = opt == "EXAT" || opt == "PXAT", seconds = opt[0] == 'E';
+                if (n && *n > 0) deadline = to_deadline(*n, seconds, absolute ? 0 : store_.now());
+                if (!deadline) return reply_error(out, "ERR invalid expire time in 'set' command"), true;
             } else {
                 return reply_error(out, "ERR syntax error"), true;
             }
@@ -166,38 +173,54 @@ bool Engine::execute(const Command& cmd, std::string& out) {
             delta = -delta;
         }
         int64_t current = 0;
-        if (auto v = store_.get(cmd[1])) {
-            auto parsed = to_int(*v);
+        std::string* value = store_.find_mutable(cmd[1]);
+        if (value) {
+            auto parsed = to_int(*value);
             if (!parsed) return reply_error(out, kNotInt), true;
             current = *parsed;
         }
         int64_t result;
         if (__builtin_add_overflow(current, delta, &result))
             return reply_error(out, "ERR increment or decrement would overflow"), true;
-        store_.set(cmd[1], std::to_string(result), store_.deadline(cmd[1]));  // keeps any TTL
-        if (logging()) log({"SET", cmd[1], std::to_string(result), "KEEPTTL"});
+        // Updating in place keeps any TTL, even one that runs out between these lines.
+        if (value) *value = std::to_string(result);
+        else store_.set(cmd[1], std::to_string(result));
+        // An existing key is logged with KEEPTTL. A new one (never set, or expired) is logged as
+        // a plain SET, which on replay clears the deadline the expired key left behind.
+        if (logging()) {
+            if (value) log({"SET", cmd[1], std::to_string(result), "KEEPTTL"});
+            else log({"SET", cmd[1], std::to_string(result)});
+        }
         reply_int(out, result);
     } else if (name == "APPEND") {
         if (argc != 3) return wrong_args(out, name), true;
-        std::string value = store_.get(cmd[1]).value_or("") + cmd[2];
-        store_.set(cmd[1], value, store_.deadline(cmd[1]));
-        if (logging()) log({"SET", cmd[1], value, "KEEPTTL"});
-        reply_int(out, static_cast<int64_t>(value.size()));
+        std::string* value = store_.find_mutable(cmd[1]);
+        size_t size = (value ? value->size() : 0) + cmd[2].size();
+        if (size > kMaxStringLen)  // replay would reject it, leaving an AOF that can't be loaded
+            return reply_error(out, "ERR string exceeds maximum allowed size (512MB)"), true;
+        if (value) value->append(cmd[2]);
+        else store_.set(cmd[1], cmd[2]);
+        // Log only the new bytes; logging the whole value would make N appends cost O(N^2) disk.
+        if (logging()) {
+            if (value) log(cmd);
+            else log({"SET", cmd[1], cmd[2]});  // as for INCR: don't append to an expired value on replay
+        }
+        reply_int(out, static_cast<int64_t>(size));
     } else if (name == "STRLEN") {
         if (argc != 2) return wrong_args(out, name), true;
-        reply_int(out, static_cast<int64_t>(store_.get(cmd[1]).value_or("").size()));
+        const std::string* v = store_.find(cmd[1]);
+        reply_int(out, v ? static_cast<int64_t>(v->size()) : 0);
 
     // ---- expiry ----
     } else if (name == "EXPIRE" || name == "PEXPIRE" || name == "PEXPIREAT" || name == "EXPIREAT") {
         if (argc != 3) return wrong_args(out, name), true;
         auto n = to_int(cmd[2]);
         if (!n) return reply_error(out, kNotInt), true;
-        Millis when = name == "EXPIRE" ? store_.now() + *n * 1000
-                    : name == "PEXPIRE" ? store_.now() + *n
-                    : name == "EXPIREAT" ? *n * 1000
-                    : *n;
-        bool ok = store_.expire_at(cmd[1], when);
-        if (ok && logging()) log({"PEXPIREAT", cmd[1], std::to_string(when)});
+        bool absolute = name == "EXPIREAT" || name == "PEXPIREAT", seconds = name[0] == 'E';
+        auto when = to_deadline(*n, seconds, absolute ? 0 : store_.now());
+        if (!when) return reply_error(out, "ERR invalid expire time in '" + lower(name) + "' command"), true;
+        bool ok = store_.expire_at(cmd[1], *when);
+        if (ok && logging()) log({"PEXPIREAT", cmd[1], std::to_string(*when)});
         reply_int(out, ok ? 1 : 0);
     } else if (name == "TTL" || name == "PTTL") {
         if (argc != 2) return wrong_args(out, name), true;

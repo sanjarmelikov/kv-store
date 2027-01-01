@@ -21,7 +21,12 @@ public:
     ~EpollPoller() override { ::close(epfd_); }
 
     void add(int fd) override { ctl(EPOLL_CTL_ADD, fd, EPOLLIN); }
-    void want_write(int fd, bool enabled) override { ctl(EPOLL_CTL_MOD, fd, EPOLLIN | (enabled ? static_cast<uint32_t>(EPOLLOUT) : 0u)); }
+    void watch(int fd, bool read, bool write) override {
+        uint32_t events = 0;
+        if (read) events |= EPOLLIN;
+        if (write) events |= EPOLLOUT;
+        ctl(EPOLL_CTL_MOD, fd, events);
+    }
     void remove(int fd) override { ::epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr); }
 
     int wait(std::vector<Event>& out, int timeout_ms) override {

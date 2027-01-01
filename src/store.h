@@ -12,8 +12,10 @@
 #include <optional>
 #include <random>
 #include <string>
-#include <unordered_map>
+#include <string_view>
 #include <vector>
+
+#include "dict.h"
 
 namespace kv {
 
@@ -29,6 +31,8 @@ public:
     std::optional<std::string> get(const std::string& key);
     // Like get() but without copying the value; the pointer is valid until the next write.
     const std::string* find(const std::string& key);
+    // Like find(), but the caller may change the value in place. The deadline is untouched.
+    std::string* find_mutable(const std::string& key);
     void set(const std::string& key, std::string value, std::optional<Millis> expire_at = std::nullopt);
     bool del(const std::string& key);
     bool exists(const std::string& key);
@@ -48,8 +52,9 @@ public:
     template <typename F>
     void for_each(F&& fn) const {
         Millis now = clock_();
-        for (const auto& [key, e] : map_)
-            if (e.expire_at == 0 || e.expire_at > now) fn(key, e.value, e.expire_at);
+        dict_.for_each([&](const Entry& e) {
+            if (e.expire_at == 0 || e.expire_at > now) fn(e.key, e.value, e.expire_at);
+        });
     }
 
     // One round of active expiry: sample up to `sample` keys with deadlines and
@@ -57,28 +62,33 @@ public:
     // (capped by `max_rounds`). Returns how many keys were deleted.
     size_t expire_cycle(size_t sample = 20, int max_rounds = 16);
 
-    size_t volatile_count() const { return volatile_keys_.size(); }
-    size_t raw_size() const { return map_.size(); }  // includes expired keys not yet collected
+    size_t volatile_count() const { return volatile_.size(); }
+    // While loading (replaying the AOF) nothing expires. The log is history: a key whose
+    // old deadline has passed by now may have been extended or persisted by a later entry,
+    // so it can only be judged once the whole file has been applied.
+    void set_loading(bool loading) { loading_ = loading; }
+
+    // Do a slice of any resize in progress, so an idle server finishes it too.
+    void resize_step(size_t buckets) { dict_.resize_step(buckets); }
+
+    size_t raw_size() const { return dict_.size(); }  // includes expired keys not yet collected
     Millis now() const { return clock_(); }  // commands compute deadlines from the same clock
 
 private:
-    struct Entry {
-        std::string value;
-        Millis expire_at = 0;  // 0 = never
-        size_t volatile_slot = SIZE_MAX;  // position in volatile_keys_ if it has a deadline
-    };
-
     bool expired(const Entry& e) const;
+    bool past(Millis deadline) const { return deadline <= clock_(); }
     void untrack(Entry& e);
-    void track(const std::string& key, Entry& e);
+    void track(Entry& e);
+    void remove(Entry* e);
     // Look up a key, deleting it first if it has expired (lazy expiry).
     Entry* find_live(const std::string& key);
 
-    std::unordered_map<std::string, Entry> map_;
-    // Keys that have a deadline, in a vector so active expiry can pick random ones in O(1).
+    Dict dict_;
+    // Entries that have a deadline, in a vector so active expiry can pick random ones in O(1).
     // Removal swaps the last element into the hole and fixes its slot.
-    std::vector<std::string> volatile_keys_;
+    std::vector<Entry*> volatile_;
     Millis (*clock_)();
+    bool loading_ = false;
     std::mt19937_64 rng_{12345};
 };
 

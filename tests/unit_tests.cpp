@@ -4,10 +4,13 @@
 
 #include <cstdio>
 #include <iostream>
+#include <random>
 #include <string>
+#include <unordered_map>
 
 #include "aof.h"
 #include "commands.h"
+#include "dict.h"
 #include "resp.h"
 #include "store.h"
 
@@ -80,6 +83,129 @@ void test_store_ttl() {
     s.set("p", "v", fake_now + 50);
     s.set("p", "w");  // plain SET clears the deadline
     CHECK(s.ttl_ms("p") == -1);
+}
+
+void test_parser_resumes_and_limits() {
+    // Feed a command one byte at a time through one ParseProgress, as the server does.
+    std::string full = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nhello\r\n";
+    Command cmd = {"left", "over", "from", "a", "longer", "command"};
+    ParseProgress progress;
+    size_t consumed = 0;
+    std::string error;
+    for (size_t i = 1; i < full.size(); ++i)
+        CHECK(parse_command_into(full.substr(0, i), cmd, consumed, error, progress) == ParseStatus::Incomplete);
+    CHECK(progress.args_done == 2);  // earlier arguments were kept, not parsed again
+    CHECK(parse_command_into(full, cmd, consumed, error, progress) == ParseStatus::Ok);
+    CHECK(cmd == Command({"SET", "k", "hello"}) && consumed == full.size() && progress.pos == 0);
+
+    // A claimed argument count allocates nothing until the arguments arrive.
+    Command fresh;
+    CHECK(parse_command_into("*1000000\r\n", fresh, consumed, error, progress) == ParseStatus::Incomplete);
+    CHECK(fresh.capacity() == 0);
+
+    ParseProgress p1, p2;
+    CHECK(parse_command_into("*11\r\n", fresh, consumed, error, p1, kUnauthenticatedLimits) == ParseStatus::Error);
+    CHECK(parse_command_into("*1\r\n$16385\r\n", fresh, consumed, error, p2, kUnauthenticatedLimits) ==
+          ParseStatus::Error);
+    CHECK(parse_command("*" + std::string(40, '1')).status == ParseStatus::Error);  // no line this long is a number
+
+    std::string out;
+    reply_error(out, "ERR bad 'x\r\n+OK'");
+    CHECK(out == "-ERR bad 'x  +OK'\r\n");  // quoted input can't forge a second reply
+}
+
+void test_dict() {
+    // Input and key from the SipHash paper's test vector. The expected value is the 1-3 variant's,
+    // from an independent Python version that reproduces the paper's own 2-4 result.
+    std::string input;
+    for (char c = 0; c < 15; ++c) input += c;
+    CHECK(siphash13(input, 0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL) == 0xd320d86d2a519956ULL);
+    CHECK(siphash13("abc", 1, 2) == siphash13("abc", 1, 2) && siphash13("abc", 1, 2) != siphash13("abc", 1, 3));
+    CHECK(siphash13("", 1, 2) != siphash13(std::string_view("\0", 1), 1, 2));
+
+    // Random operations against std::unordered_map, through many resizes.
+    Dict d;
+    std::unordered_map<std::string, std::string> model;
+    std::mt19937 rng(7);
+    bool saw_resize = false;
+    for (int i = 0; i < 200'000; ++i) {
+        std::string key = "k" + std::to_string(rng() % 50'000);
+        if (rng() % 4 == 0) {
+            Entry* e = d.find(key);
+            CHECK((e != nullptr) == (model.erase(key) == 1));
+            if (e) d.erase(e);
+        } else {
+            d.find_or_insert(key)->value = model[key] = std::to_string(i);
+        }
+        saw_resize |= d.resizing();
+    }
+    CHECK(saw_resize && d.size() == model.size());
+    for (const auto& [key, value] : model) CHECK(d.find(key) && d.find(key)->value == value);
+    size_t visited = 0;
+    d.for_each([&](const Entry& e) { visited += model.count(e.key); });
+    CHECK(visited == model.size());
+
+    // Entries stay put while the table resizes around them, and idle steps finish a resize.
+    Dict e;
+    Entry* first = e.find_or_insert("first");
+    for (int i = 0; !e.resizing() || i < 5000; ++i) e.find_or_insert("x" + std::to_string(i));
+    CHECK(e.find("first") == first);
+    e.resize_step(SIZE_MAX);
+    CHECK(!e.resizing() && e.find("first") == first);
+    e.clear();
+    CHECK(e.size() == 0 && !e.find("first"));
+}
+
+void test_expiry_edges() {
+    fake_now = 1'000'000;
+    Store s(fake_clock);
+    Engine e(s);
+    run(e, {"SET", "k", "v"});
+    std::string huge = "9223372036854775807";  // n * 1000 would overflow
+    for (const char* name : {"EXPIRE", "PEXPIRE", "EXPIREAT"})
+        CHECK(run(e, {name, "k", huge}).rfind("-ERR invalid expire time", 0) == 0);
+    CHECK(run(e, {"SET", "k", "v", "EX", huge}).rfind("-ERR invalid expire time", 0) == 0);
+    CHECK(run(e, {"TTL", "k"}) == ":-1\r\n");  // untouched
+    CHECK(run(e, {"EXPIREAT", "k", "0"}) == ":1\r\n" && run(e, {"EXISTS", "k"}) == ":0\r\n");
+}
+
+// Run `write`, wait past the short deadlines it set, then restart from the AOF.
+template <typename F>
+static std::string replayed(F write, Command query) {
+    char path[] = "/tmp/kvstore_aof_XXXXXX";
+    close(mkstemp(path));
+    fake_now = 1'000'000;
+    {
+        Store s(fake_clock);
+        Aof aof(path, FsyncPolicy::No);
+        Engine e(s, &aof);
+        write(e);
+    }
+    fake_now += 1'000'000;
+    Store s(fake_clock);
+    Aof aof(path, FsyncPolicy::No);
+    Engine e(s, &aof);
+    aof.replay([&](const Command& c) { e.replay(c); });
+    unlink(path);
+    return run(e, query);
+}
+
+void test_replay_does_not_apply_old_deadlines_early() {
+    // By restart time the first deadline is long past, but it had been extended or removed.
+    CHECK(replayed([](Engine& e) { run(e, {"SET", "k", "v", "PX", "100"}); run(e, {"EXPIRE", "k", "99999"}); },
+                   {"GET", "k"}) == "$1\r\nv\r\n");
+    CHECK(replayed([](Engine& e) { run(e, {"SET", "k", "v", "PX", "100"}); run(e, {"PERSIST", "k"}); },
+                   {"GET", "k"}) == "$1\r\nv\r\n");
+    // INCR and APPEND on a key with a deadline must not bring it back without one.
+    CHECK(replayed([](Engine& e) { run(e, {"SET", "k", "5", "PX", "100"}); run(e, {"INCR", "k"}); },
+                   {"EXISTS", "k"}) == ":0\r\n");
+    CHECK(replayed([](Engine& e) { run(e, {"SET", "k", "v", "PX", "100"}); run(e, {"APPEND", "k", "w"}); },
+                   {"EXISTS", "k"}) == ":0\r\n");
+    // A key recreated after it expired starts from nothing and has no deadline.
+    CHECK(replayed([](Engine& e) { run(e, {"SET", "k", "5", "PX", "100"}); fake_now += 200; run(e, {"INCR", "k"}); },
+                   {"GET", "k"}) == "$1\r\n1\r\n");
+    CHECK(replayed([](Engine& e) { run(e, {"SET", "k", "v", "PX", "100"}); fake_now += 200; run(e, {"APPEND", "k", "w"}); },
+                   {"GET", "k"}) == "$1\r\nw\r\n");
 }
 
 void test_glob() {
@@ -157,6 +283,10 @@ void test_aof_round_trip_and_torn_tail() {
 int main() {
     test_parser();
     test_store_ttl();
+    test_parser_resumes_and_limits();
+    test_dict();
+    test_expiry_edges();
+    test_replay_does_not_apply_old_deadlines_early();
     test_glob();
     test_commands();
     test_aof_round_trip_and_torn_tail();
