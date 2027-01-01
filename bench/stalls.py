@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The longest a client waits for a PING while another client fills the server with new keys.
 
-    python3 bench/stalls.py [BINARY]        (needs redis-benchmark; uses only the standard library)
+    python3 bench/stalls.py [BINARY] [COMMIT]   (needs redis-benchmark; COMMIT labels the row, default HEAD)
 
 Throughput hides pauses: a single-threaded server that stops for 300 ms to resize its hash
 table still posts a good average. Results append to results/stalls.jsonl.
@@ -31,8 +31,9 @@ try:
 finally:
     server.kill()
 waits.sort()
-commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
-row = {"binary": binary, "commit": commit, "host": platform.system() + " " + platform.machine(), "new_keys": KEYS,
+head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+commit = sys.argv[2] if len(sys.argv) > 2 else head
+row = {"commit": commit, "host": platform.system() + " " + platform.machine(), "new_keys": KEYS,
        "pings": len(waits), "p99_9_ms": round(waits[int(len(waits) * 0.999)], 2), "max_ms": round(waits[-1], 1)}
 print(json.dumps(row))
 with (Path(__file__).resolve().parents[1] / "results" / "stalls.jsonl").open("a") as f:

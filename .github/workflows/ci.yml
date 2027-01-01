@@ -24,6 +24,9 @@ jobs:
         run: ./build/unit_tests
       - name: Integration tests (redis-py + redis-cli against the real binary)
         run: python -m pytest tests/ --timeout 120 -q
+      - name: Docker image builds
+        if: runner.os == 'Linux'
+        run: docker build -t kv-store .
       - name: Everything again under AddressSanitizer + UBSan
         if: runner.os == 'Linux'
         run: |

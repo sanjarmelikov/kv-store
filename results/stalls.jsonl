@@ -1,0 +1,2 @@
+{"commit": "f68ba73", "host": "Linux x86_64", "new_keys": 4000000, "pings": 46452, "p99_9_ms": 0.9, "max_ms": 393.6}
+{"commit": "760da47", "host": "Linux x86_64", "new_keys": 4000000, "pings": 46387, "p99_9_ms": 0.61, "max_ms": 1.8}
