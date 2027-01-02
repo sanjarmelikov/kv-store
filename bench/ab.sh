@@ -5,6 +5,7 @@
 #
 # Builds BASE_REF in a temporary worktree, then alternates redis-benchmark runs
 # against the base binary and the current build (pipelined, 1M random keys, 50 clients).
+# AOF=everysec (or no, always) turns persistence on for both.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BASE_REF="${1:?usage: bench/ab.sh BASE_REF [RUNS]}"
@@ -17,7 +18,8 @@ cmake -S "$TMP/src" -B "$TMP/build" -DCMAKE_BUILD_TYPE=Release >/dev/null && cma
 cmake --build build -j4 >/dev/null
 
 rps() {  # rps BINARY → "set_rps get_rps" from one server run (SET first, so GETs hit real keys)
-  "$1" --port 6394 2>/dev/null &
+  rm -f "$TMP/ab.aof"
+  "$1" --port 6394 ${AOF:+--aof "$TMP/ab.aof" --appendfsync "$AOF"} 2>/dev/null &
   local pid=$! t out res=()
   sleep 0.5
   for t in set get; do
@@ -42,5 +44,5 @@ for test in set get; do
   ma=$(printf '%s\n' "${a[@]}" | median); mb=$(printf '%s\n' "${b[@]}" | median)
   change=$(python3 -c "print(f'{($mb / $ma - 1) * 100:+.1f}%')")
   printf '%-5s %14s %14s %8s\n' "$test" "$ma" "$mb" "$change"
-  echo "{\"test\": \"$test\", \"base\": \"$base_commit\", \"new\": \"$new_commit\", \"base_rps\": $ma, \"new_rps\": $mb, \"change\": \"$change\", \"runs\": $RUNS, \"clients\": $CLIENTS, \"pipeline\": $PIPELINE, \"keyspace\": $KEYSPACE, \"get_after_set\": true, \"base_all\": [$(IFS=,; echo "${a[*]}")], \"new_all\": [$(IFS=,; echo "${b[*]}")], \"timestamp\": \"$(date +%Y-%m-%dT%H:%M:%S)\"}" >> results/ab.jsonl
+  echo "{\"test\": \"$test\", \"base\": \"$base_commit\", \"new\": \"$new_commit\", \"base_rps\": $ma, \"new_rps\": $mb, \"change\": \"$change\", \"runs\": $RUNS, \"clients\": $CLIENTS, \"pipeline\": $PIPELINE, \"keyspace\": $KEYSPACE, \"get_after_set\": true, \"aof\": \"${AOF:-off}\", \"host\": \"$(uname -sm)\", \"base_all\": [$(IFS=,; echo "${a[*]}")], \"new_all\": [$(IFS=,; echo "${b[*]}")], \"timestamp\": \"$(date +%Y-%m-%dT%H:%M:%S)\"}" >> results/ab.jsonl
 done

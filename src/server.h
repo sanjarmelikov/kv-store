@@ -47,9 +47,12 @@ private:
         std::string in;
         std::string out;
         size_t out_pos = 0;
-        bool want_write = false;
+        bool watch_read = true;    // what the poller currently watches this socket for
+        bool watch_write = false;
+        bool eof = false;          // the client has finished sending (but may still be reading)
         bool close_after_write = false;
         Command cmd;  // reused for every command on this connection
+        ParseProgress progress;  // how much of a partial command is already in cmd
         std::string parse_error;
         bool authed = false;
         int proto = 2;  // RESP version negotiated with HELLO
@@ -64,6 +67,9 @@ private:
     void on_readable(int fd);
     bool flush_conn(int fd, Conn& c);  // false if the connection should be closed
     void close_conn(int fd);
+    bool start_rewrite();  // false if one is already running; throws if it can't start
+    void expire_keys();
+    void raise_fd_limit();
 
     ServerConfig config_;
     Store store_;

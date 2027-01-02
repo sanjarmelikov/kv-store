@@ -21,7 +21,7 @@ class Poller {
 public:
     virtual ~Poller() = default;
     virtual void add(int fd) = 0;                         // watch for readability
-    virtual void want_write(int fd, bool enabled) = 0;    // also watch for writability (or stop)
+    virtual void watch(int fd, bool read, bool write) = 0;  // change what an added fd is watched for
     virtual void remove(int fd) = 0;
     // Wait up to timeout_ms for events; fills `out` and returns how many.
     virtual int wait(std::vector<Event>& out, int timeout_ms) = 0;

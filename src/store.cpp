@@ -1,5 +1,6 @@
 #include "store.h"
 
+#include <algorithm>
 #include <chrono>
 
 namespace kv {
@@ -11,35 +12,35 @@ Millis now_ms() {
 
 Store::Store(Millis (*clock)()) : clock_(clock) {}
 
-bool Store::expired(const Entry& e) const { return e.expire_at != 0 && e.expire_at <= clock_(); }
+bool Store::expired(const Entry& e) const { return !loading_ && e.expire_at != 0 && past(e.expire_at); }
 
-void Store::track(const std::string& key, Entry& e) {
+void Store::track(Entry& e) {
     if (e.volatile_slot != SIZE_MAX) return;
-    e.volatile_slot = volatile_keys_.size();
-    volatile_keys_.push_back(key);
+    e.volatile_slot = volatile_.size();
+    volatile_.push_back(&e);
 }
 
 void Store::untrack(Entry& e) {
     if (e.volatile_slot == SIZE_MAX) return;
-    size_t slot = e.volatile_slot;
-    if (slot != volatile_keys_.size() - 1) {
-        // Move the last key into this slot and tell its entry where it went.
-        volatile_keys_[slot] = std::move(volatile_keys_.back());
-        map_[volatile_keys_[slot]].volatile_slot = slot;
-    }
-    volatile_keys_.pop_back();
+    // Move the last entry into this slot and tell it where it went.
+    volatile_[e.volatile_slot] = volatile_.back();
+    volatile_[e.volatile_slot]->volatile_slot = e.volatile_slot;
+    volatile_.pop_back();
     e.volatile_slot = SIZE_MAX;
 }
 
-Store::Entry* Store::find_live(const std::string& key) {
-    auto it = map_.find(key);
-    if (it == map_.end()) return nullptr;
-    if (expired(it->second)) {
-        untrack(it->second);
-        map_.erase(it);
+void Store::remove(Entry* e) {
+    untrack(*e);
+    dict_.erase(e);
+}
+
+Entry* Store::find_live(const std::string& key) {
+    Entry* e = dict_.find(key);
+    if (e && expired(*e)) {
+        remove(e);
         return nullptr;
     }
-    return &it->second;
+    return e;
 }
 
 std::optional<std::string> Store::get(const std::string& key) {
@@ -53,12 +54,17 @@ const std::string* Store::find(const std::string& key) {
     return e ? &e->value : nullptr;
 }
 
+std::string* Store::find_mutable(const std::string& key) {
+    Entry* e = find_live(key);
+    return e ? &e->value : nullptr;
+}
+
 void Store::set(const std::string& key, std::string value, std::optional<Millis> expire_at) {
-    Entry& e = map_[key];
+    Entry& e = *dict_.find_or_insert(key);
     e.value = std::move(value);
     if (expire_at) {
         e.expire_at = *expire_at;
-        track(key, e);
+        track(e);
     } else {
         // A plain SET removes any previous deadline, as in Redis.
         e.expire_at = 0;
@@ -69,8 +75,7 @@ void Store::set(const std::string& key, std::string value, std::optional<Millis>
 bool Store::del(const std::string& key) {
     Entry* e = find_live(key);
     if (!e) return false;
-    untrack(*e);
-    map_.erase(key);
+    remove(e);
     return true;
 }
 
@@ -79,29 +84,27 @@ bool Store::exists(const std::string& key) { return find_live(key) != nullptr; }
 size_t Store::size() {
     // Exact count: sweep every key with a deadline (O(volatile keys)), unlike the sampled cycle.
     Millis now = clock_();
-    for (size_t i = 0; i < volatile_keys_.size();) {
-        auto it = map_.find(volatile_keys_[i]);
-        if (it->second.expire_at <= now) {
-            untrack(it->second);  // moves the last key into slot i, so don't advance
-            map_.erase(it);
-        } else {
-            ++i;
-        }
+    for (size_t i = 0; i < volatile_.size();) {
+        if (volatile_[i]->expire_at <= now) remove(volatile_[i]);  // moves the last one into slot i, so don't advance
+        else ++i;
     }
-    return map_.size();
+    return dict_.size();
 }
 
 void Store::clear() {
-    map_.clear();
-    volatile_keys_.clear();
+    dict_.clear();
+    volatile_.clear();
 }
 
 bool Store::expire_at(const std::string& key, Millis when) {
     Entry* e = find_live(key);
     if (!e) return false;
-    e->expire_at = when;
-    track(key, *e);
-    if (expired(*e)) del(key);  // a deadline in the past deletes the key now
+    if (!loading_ && past(when)) {  // a deadline in the past deletes the key now
+        remove(e);
+        return true;
+    }
+    e->expire_at = std::max<Millis>(when, 1);  // 0 means "never", so the epoch itself becomes 1
+    track(*e);
     return true;
 }
 
@@ -117,7 +120,7 @@ int64_t Store::ttl_ms(const std::string& key) {
     Entry* e = find_live(key);
     if (!e) return -2;
     if (e->expire_at == 0) return -1;
-    return e->expire_at - clock_();
+    return std::max<int64_t>(e->expire_at - clock_(), 0);  // the clock may tick past it: -1/-2 mean other things
 }
 
 std::optional<Millis> Store::deadline(const std::string& key) {
@@ -129,26 +132,23 @@ std::optional<Millis> Store::deadline(const std::string& key) {
 std::vector<std::string> Store::keys(const std::string& pattern) {
     std::vector<std::string> out;
     Millis now = clock_();
-    for (const auto& [key, e] : map_) {
-        if (e.expire_at != 0 && e.expire_at <= now) continue;
-        if (glob_match(pattern, key)) out.push_back(key);
-    }
+    dict_.for_each([&](const Entry& e) {
+        if (e.expire_at != 0 && e.expire_at <= now) return;
+        if (glob_match(pattern, e.key)) out.push_back(e.key);
+    });
     return out;
 }
 
 size_t Store::expire_cycle(size_t sample, int max_rounds) {
     size_t deleted_total = 0;
-    for (int round = 0; round < max_rounds && !volatile_keys_.empty(); ++round) {
-        size_t n = std::min(sample, volatile_keys_.size());
+    for (int round = 0; round < max_rounds && !volatile_.empty(); ++round) {
+        size_t n = std::min(sample, volatile_.size());
         size_t deleted = 0;
         Millis now = clock_();
-        for (size_t i = 0; i < n && !volatile_keys_.empty(); ++i) {
-            size_t slot = std::uniform_int_distribution<size_t>(0, volatile_keys_.size() - 1)(rng_);
-            std::string key = volatile_keys_[slot];  // copy: untrack may overwrite the slot
-            auto it = map_.find(key);
-            if (it->second.expire_at <= now) {
-                untrack(it->second);
-                map_.erase(it);
+        for (size_t i = 0; i < n && !volatile_.empty(); ++i) {
+            Entry* e = volatile_[std::uniform_int_distribution<size_t>(0, volatile_.size() - 1)(rng_)];
+            if (e->expire_at <= now) {
+                remove(e);
                 ++deleted;
             }
         }

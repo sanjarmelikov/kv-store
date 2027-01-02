@@ -4,12 +4,14 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -21,6 +23,10 @@ namespace {
 
 constexpr size_t kReadChunk = 16 * 1024;
 constexpr size_t kMaxQueryBuffer = 1024 * 1024 * 1024;  // 1 GB, as in Redis
+constexpr size_t kMaxReadPerPass = 1024 * 1024;  // then other clients get a turn
+constexpr int kExpireBudgetMs = 10;  // per tick, so at most ~10% of the time goes to expiry
+constexpr size_t kResizeBucketsPerTick = 1024;  // well under a millisecond
+constexpr size_t kReservedFds = 32;  // log, AOF, rewrite, poller, listener, stdio
 constexpr int kTickMs = 100;  // active expiry and everysec fsync run this often
 
 void set_nonblocking(int fd) {
@@ -38,6 +44,7 @@ Server::Server(ServerConfig config)
       poller_(make_poller()) {
     if (aof_) replayed_ = aof_->replay([this](const Command& cmd) { engine_.replay(cmd); });
 
+    raise_fd_limit();
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) throw std::runtime_error(std::string("socket: ") + std::strerror(errno));
     int yes = 1;
@@ -92,21 +99,67 @@ void Server::run() {
 
         Millis now = now_ms();
         if (now - last_tick >= kTickMs) {
-            store_.expire_cycle();
+            expire_keys();
+            store_.resize_step(kResizeBucketsPerTick);
             if (aof_) {
                 aof_->tick();
                 aof_->poll_rewrite();
                 size_t base = std::max<size_t>(aof_->size_after_last_rewrite(), 1);
-                if (config_.auto_aof_rewrite_percentage > 0 && !aof_->rewriting() &&
+                if (config_.auto_aof_rewrite_percentage > 0 && !aof_->rewriting() && !aof_->rewrite_failed_recently() &&
                     aof_->bytes_written() >= config_.auto_aof_rewrite_min_size &&
                     (aof_->bytes_written() - std::min(aof_->bytes_written(), base)) * 100 / base >=
-                        static_cast<size_t>(config_.auto_aof_rewrite_percentage))
-                    aof_->begin_rewrite(store_);
+                        static_cast<size_t>(config_.auto_aof_rewrite_percentage)) {
+                    try {
+                        start_rewrite();
+                    } catch (const std::exception& e) {  // e.g. no memory to fork: keep serving
+                        std::cerr << "AOF rewrite: " << e.what() << "\n";
+                    }
+                }
             }
             last_tick = now;
         }
     }
     if (aof_) aof_->flush();
+}
+
+// Each connection is a file descriptor, and the usual limit is 1024. Past it accept() fails
+// while the poller keeps reporting the waiting client, so the loop would spin. Ask for enough,
+// and if the system refuses, lower max_clients so extra clients are turned away properly.
+void Server::raise_fd_limit() {
+    rlimit lim{};
+    if (::getrlimit(RLIMIT_NOFILE, &lim) != 0) return;
+    rlim_t want = config_.max_clients + kReservedFds;
+    if (lim.rlim_cur < want) {
+        rlimit raised = lim;
+        raised.rlim_cur = lim.rlim_max == RLIM_INFINITY ? want : std::min<rlim_t>(want, lim.rlim_max);
+        if (::setrlimit(RLIMIT_NOFILE, &raised) == 0) lim = raised;
+    }
+    if (lim.rlim_cur < want) {
+        config_.max_clients = lim.rlim_cur > kReservedFds ? static_cast<size_t>(lim.rlim_cur) - kReservedFds : 1;
+        std::cerr << "warning: open-file limit is " << lim.rlim_cur << "; allowing " << config_.max_clients
+                  << " clients\n";
+    }
+}
+
+// Keep collecting while the sampler keeps finding lots of expired keys, up to a time budget.
+// A fixed number of samples would cap deletion at a few thousand keys a second, and a faster
+// stream of short-lived keys would then grow memory without limit.
+void Server::expire_keys() {
+    auto start = std::chrono::steady_clock::now();
+    constexpr size_t kSample = 20;
+    constexpr int kRounds = 16;
+    // Fewer deletions than 25% of a full cycle means the cycle stopped early: nothing left worth chasing.
+    while (store_.expire_cycle(kSample, kRounds) * 4 > kSample * kRounds)
+        if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(kExpireBudgetMs)) break;
+}
+
+bool Server::start_rewrite() {
+    return aof_->begin_rewrite(store_, [this] {
+        // The child inherits every socket. Left open, they would keep the port taken and clients
+        // connected for as long as the child runs, even after the server closes them or dies.
+        ::close(listen_fd_);
+        for (auto& [fd, _] : conns_) ::close(fd);
+    });
 }
 
 void Server::accept_clients() {
@@ -136,15 +189,23 @@ void Server::accept_clients() {
 
 void Server::on_readable(int fd) {
     Conn& c = conns_.at(fd);
+    if (c.eof) return;
     char buf[kReadChunk];
-    while (true) {
+    size_t got = 0;
+    while (got < kMaxReadPerPass) {  // the rest stays in the socket and is reported again
         ssize_t n = ::read(fd, buf, sizeof buf);
         if (n > 0) {
+            got += static_cast<size_t>(n);
             c.in.append(buf, static_cast<size_t>(n));
             if (c.in.size() > kMaxQueryBuffer) return close_conn(fd);
             continue;
         }
-        if (n == 0) return close_conn(fd);  // client closed the connection
+        if (n == 0) {
+            // The client finished sending. Commands that arrived just before still run, and
+            // their replies are sent before the connection closes.
+            c.eof = true;
+            break;
+        }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
         return close_conn(fd);
@@ -154,7 +215,9 @@ void Server::on_readable(int fd) {
     size_t pos = 0;
     while (pos < c.in.size() && !c.close_after_write) {
         size_t consumed = 0;
-        ParseStatus st = parse_command_into(std::string_view(c.in).substr(pos), c.cmd, consumed, c.parse_error);
+        bool trusted = config_.requirepass.empty() || c.authed;
+        ParseStatus st = parse_command_into(std::string_view(c.in).substr(pos), c.cmd, consumed, c.parse_error,
+                                            c.progress, trusted ? ParseLimits{} : kUnauthenticatedLimits);
         if (st == ParseStatus::Incomplete) break;
         if (st == ParseStatus::Error) {
             reply_error(c.out, "ERR Protocol error: " + c.parse_error);
@@ -172,6 +235,7 @@ void Server::on_readable(int fd) {
         }
     }
     c.in.erase(0, pos);  // keep any partial command for the next read
+    if (c.eof) c.close_after_write = true;
 }
 
 bool Server::flush_conn(int fd, Conn& c) {
@@ -188,15 +252,18 @@ bool Server::flush_conn(int fd, Conn& c) {
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             // Socket buffer full: ask to be told when it drains, and finish later.
-            if (!c.want_write) poller_->want_write(fd, c.want_write = true);
+            // After EOF stop watching reads: a closed stream is always "readable".
+            bool read = !c.eof;
+            if (!c.watch_write || c.watch_read != read) poller_->watch(fd, c.watch_read = read, c.watch_write = true);
             return true;
         }
         return false;
     }
     c.out.clear();
     c.out_pos = 0;
-    if (c.want_write) poller_->want_write(fd, c.want_write = false);
-    return !c.close_after_write;
+    if (c.close_after_write) return false;
+    if (c.watch_write) poller_->watch(fd, c.watch_read = true, c.watch_write = false);
+    return true;
 }
 
 namespace {
@@ -275,9 +342,14 @@ bool Server::check_auth(Conn& c, int fd) {
     const Command& cmd = c.cmd;
     if (is_named(cmd, "BGREWRITEAOF") && (config_.requirepass.empty() || c.authed)) {
         if (!aof_) reply_error(c.out, "ERR AOF is not enabled (start with --aof)");
-        else if (!aof_->begin_rewrite(store_))
-            reply_error(c.out, "ERR Background append only file rewriting already in progress");
-        else reply_simple(c.out, "Background append only file rewriting started");
+        else {
+            try {
+                if (start_rewrite()) reply_simple(c.out, "Background append only file rewriting started");
+                else reply_error(c.out, "ERR Background append only file rewriting already in progress");
+            } catch (const std::exception& e) {
+                reply_error(c.out, std::string("ERR can't rewrite the AOF: ") + e.what());
+            }
+        }
         return true;
     }
     if (is_named(cmd, "HELLO")) {

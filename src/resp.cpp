@@ -13,15 +13,19 @@ void append_int(std::string& out, int64_t n) {
     out.append(buf, static_cast<size_t>(end - buf));
 }
 
-constexpr size_t kMaxBulkLen = 512 * 1024 * 1024;  // Redis's limit for one string
-constexpr size_t kMaxArgs = 1024 * 1024;
+constexpr size_t kMaxIntLine = 32;  // longer than any 64-bit integer
+constexpr size_t kMaxErrorLen = 512;
 constexpr size_t kMaxInline = 64 * 1024;
 
 // Parse a decimal integer that ends at the next \r\n starting at `pos`.
 // Returns the number and moves `pos` past the \r\n, or nullopt if the line isn't complete yet.
 std::optional<int64_t> read_int_line(std::string_view buf, size_t& pos, bool& bad) {
-    size_t end = buf.find("\r\n", pos);
-    if (end == std::string_view::npos) return std::nullopt;
+    size_t end = buf.substr(pos, kMaxIntLine).find("\r\n");
+    if (end == std::string_view::npos) {
+        bad = buf.size() - pos >= kMaxIntLine;  // no number is this long: don't wait for more
+        return std::nullopt;
+    }
+    end += pos;
     int64_t value = 0;
     auto [ptr, ec] = std::from_chars(buf.data() + pos, buf.data() + end, value);
     if (ec != std::errc() || ptr != buf.data() + end) {
@@ -54,43 +58,52 @@ ParseStatus parse_inline(std::string_view buf, Command& out, size_t& consumed, s
 
 }  // namespace
 
-ParseStatus parse_command_into(std::string_view buf, Command& out, size_t& consumed, std::string& error) {
+ParseStatus parse_command_into(std::string_view buf, Command& out, size_t& consumed, std::string& error,
+                               ParseProgress& progress, const ParseLimits& limits) {
     if (buf.empty()) return ParseStatus::Incomplete;
     if (buf[0] != '*') return parse_inline(buf, out, consumed, error);
 
-    size_t pos = 1;
     bool bad = false;
-    auto count = read_int_line(buf, pos, bad);
-    if (bad) return error = "invalid multibulk length", ParseStatus::Error;
-    if (!count) return ParseStatus::Incomplete;
-    if (*count < 0 || static_cast<size_t>(*count) > kMaxArgs)
-        return error = "invalid multibulk length", ParseStatus::Error;
-
-    size_t n_args = static_cast<size_t>(*count);
-    if (out.size() < n_args) out.resize(n_args);  // grow only; strings keep their capacity
-    for (size_t i = 0; i < n_args; ++i) {
+    if (progress.pos == 0) {
+        size_t pos = 1;
+        auto count = read_int_line(buf, pos, bad);
+        if (bad) return error = "invalid multibulk length", ParseStatus::Error;
+        if (!count) return ParseStatus::Incomplete;
+        if (*count < 0 || static_cast<size_t>(*count) > limits.max_args)
+            return error = "invalid multibulk length", ParseStatus::Error;
+        progress = {static_cast<size_t>(*count), 0, pos};
+    }
+    while (progress.args_done < progress.args_total) {
+        size_t pos = progress.pos;
         if (pos >= buf.size()) return ParseStatus::Incomplete;
         if (buf[pos] != '$') return error = "expected '$'", ParseStatus::Error;
         ++pos;
         auto len = read_int_line(buf, pos, bad);
         if (bad) return error = "invalid bulk length", ParseStatus::Error;
         if (!len) return ParseStatus::Incomplete;
-        if (*len < 0 || static_cast<size_t>(*len) > kMaxBulkLen)
+        if (*len < 0 || static_cast<size_t>(*len) > limits.max_bulk)
             return error = "invalid bulk length", ParseStatus::Error;
         size_t n = static_cast<size_t>(*len);
         if (buf.size() < pos + n + 2) return ParseStatus::Incomplete;
-        if (buf.substr(pos + n, 2) != "\r\n") return error = "bulk string not terminated", ParseStatus::Error;
-        out[i].assign(buf.data() + pos, n);
-        pos += n + 2;
+        if (buf[pos + n] != '\r' || buf[pos + n + 1] != '\n')
+            return error = "bulk string not terminated", ParseStatus::Error;
+        // Grow one argument at a time as they arrive: the client's claimed count isn't trusted
+        // with memory. Existing strings are reused, so they keep their capacity.
+        if (progress.args_done == out.size()) out.emplace_back();
+        out[progress.args_done].assign(buf.data() + pos, n);
+        ++progress.args_done;
+        progress.pos = pos + n + 2;
     }
-    out.resize(n_args);  // drop leftovers from a longer previous command
-    consumed = pos;
+    out.resize(progress.args_total);  // drop leftovers from a longer previous command
+    consumed = progress.pos;
+    progress = {};
     return ParseStatus::Ok;
 }
 
 ParseResult parse_command(std::string_view buf) {
     ParseResult r{ParseStatus::Incomplete, {}, 0, {}};
-    r.status = parse_command_into(buf, r.command, r.consumed, r.error);
+    ParseProgress progress;
+    r.status = parse_command_into(buf, r.command, r.consumed, r.error, progress);
     if (r.status != ParseStatus::Ok) r.command.clear();
     return r;
 }
@@ -103,7 +116,9 @@ void reply_simple(std::string& out, std::string_view s) {
 
 void reply_error(std::string& out, std::string_view msg) {
     out += '-';
-    out += msg;
+    // Messages can quote client input. A line break in it would end the reply early and
+    // let the rest be read as a second, forged reply.
+    for (char c : msg.substr(0, kMaxErrorLen)) out += (c == '\r' || c == '\n') ? ' ' : c;
     out += "\r\n";
 }
 

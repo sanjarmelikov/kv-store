@@ -26,9 +26,10 @@ public:
 
 private:
     // True when writes must be appended to the AOF. Every log({...}) call is guarded
-    // by this, so the command copy is only built when persistence is on.
+    // by this, so nothing is encoded when persistence is off.
     bool logging() const { return aof_ && !replaying_; }
-    void log(const Command& cmd);
+    void log(std::initializer_list<std::string_view> cmd) { aof_->append(cmd); }
+    void log(const Command& cmd) { aof_->append(cmd); }
     Store& store_;
     Aof* aof_;
     bool replaying_ = false;

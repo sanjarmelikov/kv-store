@@ -22,9 +22,10 @@ public:
     ~KqueuePoller() override { ::close(kq_); }
 
     void add(int fd) override { change(fd, EVFILT_READ, EV_ADD | EV_ENABLE); }
-    void want_write(int fd, bool enabled) override {
+    void watch(int fd, bool read, bool write) override {
         // Unlike epoll, kqueue watches read and write as separate filters.
-        change(fd, EVFILT_WRITE, enabled ? (EV_ADD | EV_ENABLE) : EV_DELETE, /*ignore_missing=*/!enabled);
+        change(fd, EVFILT_READ, read ? (EV_ADD | EV_ENABLE) : EV_DELETE, /*ignore_missing=*/!read);
+        change(fd, EVFILT_WRITE, write ? (EV_ADD | EV_ENABLE) : EV_DELETE, /*ignore_missing=*/!write);
     }
     void remove(int fd) override {
         // Closing the fd removes its filters automatically; nothing to do.

@@ -1,5 +1,6 @@
 """Shared helpers: start the real server binary on a free port."""
 
+import os
 import signal
 import socket
 import subprocess
@@ -9,7 +10,8 @@ from pathlib import Path
 import pytest
 import redis
 
-BINARY = Path(__file__).resolve().parents[1] / "build" / "kv-store"
+# KV_BINARY points the suite at another build, such as the AddressSanitizer one in CI.
+BINARY = Path(os.environ.get("KV_BINARY") or Path(__file__).resolve().parents[1] / "build" / "kv-store")
 
 
 def free_port() -> int:
